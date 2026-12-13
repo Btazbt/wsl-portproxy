@@ -6,7 +6,7 @@ The script finds your Windows LAN IPv4 address and the current WSL2 IP, lists th
 
 ## Why it is idempotent
 
-The WSL2 IP can change after a reboot, so this script is often scheduled to run every few minutes. A naive version deletes and re-adds every `portproxy` rule on each run, even when nothing changed. Repeatedly deleting and re-adding `netsh portproxy` rules can crash the Windows **IP Helper** service (`iphlpsvc`), and while that service is stopped, none of the forwarded ports (for example 80 and 443) are reachable from the LAN.
+The WSL2 IP can change after a reboot, so `install-scheduled-task.ps1` runs this script at startup and every few minutes. A naive version deletes and re-adds every `portproxy` rule on each run, even when nothing changed. Repeatedly deleting and re-adding `netsh portproxy` rules can crash the Windows **IP Helper** service (`iphlpsvc`), and while that service is stopped, none of the forwarded ports (for example 80 and 443) are reachable from the LAN.
 
 This version:
 
@@ -21,7 +21,7 @@ This version:
 - Windows 10 or Windows 11 with WSL2 in the default NAT networking mode.
 - Windows PowerShell 5.1 or PowerShell 7, **run as Administrator** (the script has `#Requires -RunAsAdministrator`).
 - `ss` inside the WSL distribution (from the `iproute2` package, installed by default on Ubuntu).
-- Administrator rights for Task Scheduler if you schedule it.
+- Administrator rights to install or remove the scheduled task (`install-scheduled-task.ps1`, which also has `#Requires -RunAsAdministrator`).
 
 ## Usage
 
@@ -54,18 +54,51 @@ Unchanged: 192.168.x.x:443 -> 172.x.x.x:443
 
 ## Run it automatically with Task Scheduler
 
-WSL2 gets a new IP after restarts, so schedule the script to run at startup and periodically:
+WSL2 gets a new IP after a restart, so the forwarder needs to run at startup and again every few minutes. `install-scheduled-task.ps1` registers that task. Run it from an elevated PowerShell session. Re-running it updates the same task (`Register-ScheduledTask -Force`) instead of creating a second one.
 
-1. Open **Task Scheduler** and choose **Create Task**.
-2. **General** tab: give it a name, select **Run whether user is logged on or not**, and check **Run with highest privileges**.
-3. **Triggers** tab: add **At startup**, and optionally **At log on**. If you add a repeating trigger (for example every 15 minutes), add it only **once**. Two overlapping repeating triggers make the script run twice as often for no benefit.
-4. **Actions** tab: start a program
-   - Program: `powershell.exe`
-   - Arguments: `-NoProfile -ExecutionPolicy Bypass -File "C:\Scripts\wsl-portproxy.ps1"`
-   - Add `-Distro <name>` if you want a distribution other than the default.
-5. Save the task and enter an administrator account when prompted.
+Default install. The task is named `WSL-PortProxy`, uses the default WSL distribution, and repeats every 15 minutes:
 
-Because unchanged runs make no changes, running it every 15 minutes is cheap and does not churn `portproxy` rules.
+```powershell
+.\install-scheduled-task.ps1
+```
+
+Use a specific distribution (see names with `wsl -l -v`):
+
+```powershell
+.\install-scheduled-task.ps1 -Distro Ubuntu-24.04
+```
+
+Choose a different interval, from 1 to 1440 minutes:
+
+```powershell
+.\install-scheduled-task.ps1 -IntervalMinutes 5
+```
+
+Remove the task:
+
+```powershell
+.\install-scheduled-task.ps1 -Uninstall
+```
+
+After a successful install, run the task once immediately with the command the script prints:
+
+```powershell
+Start-ScheduledTask -TaskName 'WSL-PortProxy'
+```
+
+`-ScriptPath` defaults to `wsl-portproxy.ps1` beside the installer. `-User` defaults to the account running the installer (`USERDOMAIN\USERNAME`).
+
+The task runs as that user, not as `SYSTEM`. `wsl.exe` only sees distributions registered for a Windows user, so a `SYSTEM` task cannot find the distro. Logon type is `S4U`: run whether or not that user is logged on, with highest privileges, and without storing a password. The account needs the **Log on as a batch job** right, which local Administrators have by default.
+
+There is a single **At startup** trigger. Its repetition interval is `-IntervalMinutes`, and the repetition has no end time, so it keeps running indefinitely. Windows PowerShell 5.1 cannot set that repetition directly on an `-AtStartup` trigger; the installer copies `.Repetition` from a temporary `-Once` trigger that is never registered. That keeps the task to one trigger. Two overlapping repeating triggers would run the script twice as often for no benefit. If a run is still in progress, another start is ignored (`MultipleInstances IgnoreNew`). Each run is limited to 5 minutes. Unchanged runs do not rewrite `portproxy` rules, so a 15-minute interval does not churn the IP Helper service.
+
+```powershell
+Get-Help .\install-scheduled-task.ps1 -Full
+```
+
+### Manual setup
+
+You can create the same task by hand. Use one **At startup** trigger that repeats indefinitely at the interval you want. Start `powershell.exe` with `-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "<path-to>\wsl-portproxy.ps1"`, and append `-Distro "<name>"` when you need a distribution other than the default. Run it as the user who owns the WSL distro (not `SYSTEM`), with highest privileges. Set **If the task is already running** to **Do not start a new instance**. Do not add a second repeating trigger.
 
 ## Security and behavior notes
 
